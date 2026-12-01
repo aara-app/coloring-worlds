@@ -1330,7 +1330,7 @@
   }
 
   /* ================= parent gate ================= */
-  var holdTimer = null, holdStart = 0, holdActive = false;
+  var holdTimer = null, holdStart = 0, holdActive = false, holdDone = null;
   /* Gate haptics via the Capacitor Haptics plugin: a light buzz when the
    * hold starts, a success buzz when it completes. Same defensive guard
    * as sounds.js — native only, silently no-ops on web / missing plugin. */
@@ -1374,37 +1374,40 @@
     $("btn-grown").addEventListener("click", function () { openParentGate(); });
     $("gate-cancel").addEventListener("click", function () { $("gate-modal").classList.add("hidden"); stopHold(); });
     var holdBtn = $("gate-hold");
-    // Hold-to-confirm v2. Two iOS WKWebView traps broke earlier builds:
-    // (1) a plain pointerdown gets cancelled mid-press (scroll gesture /
-    // long-press handling), and (2) requestAnimationFrame callbacks are
-    // suspended while a touch is held down, so an rAF-driven progress bar
-    // never fills until the finger lifts — by which time the release has
-    // already cancelled the hold. So: start from BOTH touchstart
-    // ({ passive: false } + preventDefault, so the press is never stolen by
-    // scrolling) and pointerdown, guarded by holdActive so one press starts
-    // exactly one timer; drive progress with setInterval (not rAF), which
-    // keeps firing during a held touch. Only a real release (touchend /
-    // pointerup) ends the hold early — touchcancel/pointercancel fire
-    // spuriously on iOS and must NOT stop it; the math question after the
-    // hold is the real gate. touchmove is swallowed for the same reason.
+    // Hold-to-confirm v3. Builds 6/7 still failed on Raji's iPhone: while
+    // a touch is held inside the scrollable modal card, WKWebView treats
+    // the press as scroll-tracking and pauses JS timers (setInterval just
+    // like rAF before it), so the bar never filled and the release then
+    // cancelled everything. v3 removes JS from the progress path: the
+    // fill is a CSS transition on the bar (compositor-driven, immune to
+    // timer pausing), completion is signalled by transitionend with a
+    // setTimeout fallback, and the whole modal swallows touchmove so the
+    // card can never start scrolling under the press. Release is heard on
+    // window, not just the button, so a finger that drifts a few px still
+    // cancels cleanly. touchcancel/pointercancel stay ignored — they fire
+    // spuriously on iOS; the math question is the real gate.
+    function completeHold() {
+      if (!holdActive) return;
+      stopHold();
+      gateHaptic(true);
+      openMath();
+    }
     function startHold(e) {
       if (holdActive) return;
       holdActive = true;
       buzzTap();
       if (e && e.preventDefault) e.preventDefault();
-      if (e && e.pointerId !== undefined && holdBtn.setPointerCapture) {
-        try { holdBtn.setPointerCapture(e.pointerId); } catch (err) {}
-      }
       holdStart = Date.now();
       var bar = $("gate-bar");
       bar.style.transition = "none";
       bar.style.width = "0%";
-      holdTimer = setInterval(function () {
-        if (!holdActive) return;
-        var p = Math.min(1, (Date.now() - holdStart) / 3000);
-        bar.style.width = (p * 100) + "%";
-        if (p >= 1) { stopHold(); gateHaptic(true); openMath(); }
-      }, 50);
+      // Force reflow so the transition below starts from 0%.
+      void bar.offsetWidth;
+      bar.style.transition = "width 3s linear";
+      bar.style.width = "100%";
+      holdDone = function () { completeHold(); };
+      bar.addEventListener("transitionend", holdDone);
+      holdTimer = setTimeout(completeHold, 3200);
     }
     function endHold() {
       // No-op if the press already completed (openMath ran) or never began.
@@ -1413,10 +1416,10 @@
     }
     holdBtn.addEventListener("touchstart", startHold, { passive: false });
     holdBtn.addEventListener("pointerdown", startHold);
-    holdBtn.addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
     ["touchend", "pointerup"].forEach(function (ev) {
-      holdBtn.addEventListener(ev, endHold);
+      window.addEventListener(ev, endHold);
     });
+    $("gate-modal").addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
     // A long press must never pop the iOS callout / context menu.
     holdBtn.addEventListener("contextmenu", function (e) { e.preventDefault(); });
     $("math-cancel").addEventListener("click", function () { $("math-modal").classList.add("hidden"); });
@@ -1437,11 +1440,15 @@
     });
   }
   function stopHold() {
-    if (holdTimer) { clearInterval(holdTimer); cancelAnimationFrame(holdTimer); }
+    if (holdTimer) { clearTimeout(holdTimer); clearInterval(holdTimer); cancelAnimationFrame(holdTimer); }
     holdTimer = null;
     holdActive = false;
     var bar = $("gate-bar");
-    if (bar) { bar.style.transition = "width .2s"; bar.style.width = "0%"; }
+    if (bar) {
+      if (holdDone) { bar.removeEventListener("transitionend", holdDone); holdDone = null; }
+      bar.style.transition = "width .2s";
+      bar.style.width = "0%";
+    }
   }
   /* Number-pad parent gate: type the answer, e.g. 60 + 5 = __ */
   var mathA = 0, mathB = 0, mathAns = 0, mathEntry = "";
