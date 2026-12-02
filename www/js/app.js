@@ -31,13 +31,10 @@
       btn.disabled = !!unlocked;
     }
   }
-  /* The parent gate (hold 3s + math) is the one door to purchases and
+  /* The parent gate (a math question) is the one door to purchases and
    * settings. Kids who tap anything locked land here via promptUnlock. */
   function openParentGate() {
-    stopHold();
-    var bar = $("gate-bar");
-    if (bar) { bar.style.transition = "none"; bar.style.width = "0%"; }
-    $("gate-modal").classList.remove("hidden");
+    openMath();
   }
   function promptUnlock(msg) {
     closeColorModal();
@@ -1330,9 +1327,8 @@
   }
 
   /* ================= parent gate ================= */
-  var holdTimer = null, holdStart = 0, holdActive = false, holdDone = null;
-  /* Gate haptics via the Capacitor Haptics plugin: a light buzz when the
-   * hold starts, a success buzz when it completes. Same defensive guard
+  /* Gate haptics via the Capacitor Haptics plugin: a light buzz on taps,
+   * a success buzz when the gate opens. Same defensive guard
    * as sounds.js — native only, silently no-ops on web / missing plugin. */
   function gateHaptic(success) {
     try {
@@ -1372,56 +1368,11 @@
   }
   function initGate() {
     $("btn-grown").addEventListener("click", function () { openParentGate(); });
-    $("gate-cancel").addEventListener("click", function () { $("gate-modal").classList.add("hidden"); stopHold(); });
-    var holdBtn = $("gate-hold");
-    // Hold-to-confirm v3. Builds 6/7 still failed on Raji's iPhone: while
-    // a touch is held inside the scrollable modal card, WKWebView treats
-    // the press as scroll-tracking and pauses JS timers (setInterval just
-    // like rAF before it), so the bar never filled and the release then
-    // cancelled everything. v3 removes JS from the progress path: the
-    // fill is a CSS transition on the bar (compositor-driven, immune to
-    // timer pausing), completion is signalled by transitionend with a
-    // setTimeout fallback, and the whole modal swallows touchmove so the
-    // card can never start scrolling under the press. Release is heard on
-    // window, not just the button, so a finger that drifts a few px still
-    // cancels cleanly. touchcancel/pointercancel stay ignored — they fire
-    // spuriously on iOS; the math question is the real gate.
-    function completeHold() {
-      if (!holdActive) return;
-      stopHold();
-      gateHaptic(true);
-      openMath();
-    }
-    function startHold(e) {
-      if (holdActive) return;
-      holdActive = true;
-      buzzTap();
-      if (e && e.preventDefault) e.preventDefault();
-      holdStart = Date.now();
-      var bar = $("gate-bar");
-      bar.style.transition = "none";
-      bar.style.width = "0%";
-      // Force reflow so the transition below starts from 0%.
-      void bar.offsetWidth;
-      bar.style.transition = "width 3s linear";
-      bar.style.width = "100%";
-      holdDone = function () { completeHold(); };
-      bar.addEventListener("transitionend", holdDone);
-      holdTimer = setTimeout(completeHold, 3200);
-    }
-    function endHold() {
-      // No-op if the press already completed (openMath ran) or never began.
-      if (!holdActive) return;
-      stopHold();
-    }
-    holdBtn.addEventListener("touchstart", startHold, { passive: false });
-    holdBtn.addEventListener("pointerdown", startHold);
-    ["touchend", "pointerup"].forEach(function (ev) {
-      window.addEventListener(ev, endHold);
-    });
-    $("gate-modal").addEventListener("touchmove", function (e) { e.preventDefault(); }, { passive: false });
-    // A long press must never pop the iOS callout / context menu.
-    holdBtn.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+    // Math question gate (Build 10). The old hold-to-confirm button is
+    // gone: builds 6-9 kept failing on Raji's iPhone because WKWebView
+    // treats a held press inside the modal as scroll-tracking. The math
+    // gate is plain taps on an on-screen number pad — nothing to hold,
+    // no timers in the interaction path.
     $("math-cancel").addEventListener("click", function () { $("math-modal").classList.add("hidden"); });
     $("grown-back").addEventListener("click", function () { enterHome(); });
     // Purchase lives behind the parent gate: the Grown-ups Unlock
@@ -1439,51 +1390,68 @@
       }
     });
   }
-  function stopHold() {
-    if (holdTimer) { clearTimeout(holdTimer); clearInterval(holdTimer); cancelAnimationFrame(holdTimer); }
-    holdTimer = null;
-    holdActive = false;
-    var bar = $("gate-bar");
-    if (bar) {
-      if (holdDone) { bar.removeEventListener("transitionend", holdDone); holdDone = null; }
-      bar.style.transition = "width .2s";
-      bar.style.width = "0%";
+  /* Math question parent gate: solve on the on-screen number pad,
+   * e.g. "What is 7 + 5?" Fresh question on every open and after every
+   * wrong answer. Fully offline — the answer is never stored or sent. */
+  var mathText = "", mathAns = 0, mathEntry = "", mathBusy = false;
+  function newMathQuestion() {
+    var kind = Math.floor(Math.random() * 3); // 0 add, 1 subtract, 2 multiply
+    var a, b;
+    if (kind === 0) {
+      mathAns = 4 + Math.floor(Math.random() * 33);      // answer 4..36
+      a = 2 + Math.floor(Math.random() * (mathAns - 3)); // 2..ans-2
+      b = mathAns - a;                                   // 2..ans-2
+      mathText = a + " + " + b;
+    } else if (kind === 1) {
+      a = 4 + Math.floor(Math.random() * 33);            // 4..36
+      b = 2 + Math.floor(Math.random() * (a - 3));       // 2..a-2
+      mathAns = a - b;                                   // 2..34, never negative
+      mathText = a + " - " + b;
+    } else {
+      a = 2 + Math.floor(Math.random() * 5);             // 2..6
+      b = 2 + Math.floor(Math.random() * 5);             // 2..6
+      mathAns = a * b;                                   // 4..36
+      mathText = a + " × " + b;
     }
+    mathEntry = "";
+    mathBusy = false;
+    renderMathEntry();
   }
-  /* Number-pad parent gate: type the answer, e.g. 60 + 5 = __ */
-  var mathA = 0, mathB = 0, mathAns = 0, mathEntry = "";
   function renderMathEntry() {
-    $("math-q").innerHTML = mathA + " + " + mathB + " = " +
+    var box = $("math-q");
+    box.classList.remove("shake");
+    box.innerHTML = mathText + " = " +
       "<span>" + mathEntry + "</span>" + '<span class="caret"></span>';
   }
   function checkMath() {
-    if (mathEntry !== "" && parseInt(mathEntry, 10) === mathAns) {
+    if (mathBusy || mathEntry === "") return;
+    if (parseInt(mathEntry, 10) === mathAns) {
       $("math-modal").classList.add("hidden");
       mathEntry = "";
+      gateHaptic(true);
       sfx("select");
       openGrownups();
     } else {
       sfx("error");
+      mathBusy = true;
       var box = $("math-q");
       box.classList.remove("shake");
       void box.offsetWidth; // restart the animation
       box.classList.add("shake");
-      mathEntry = "";
-      setTimeout(renderMathEntry, 200);
+      box.innerHTML = "Try again!";
+      setTimeout(newMathQuestion, 800);
     }
   }
   function openMath() {
-    $("gate-modal").classList.add("hidden");
-    mathA = 20 + Math.floor(Math.random() * 41); // 20..60 (like 60 + 5)
-    mathB = 2 + Math.floor(Math.random() * 8);   // 2..9
-    mathAns = mathA + mathB;
-    mathEntry = "";
-    renderMathEntry();
+    newMathQuestion();
     $("math-modal").classList.remove("hidden");
   }
   function initNumpad() {
+    var mathTitle = document.querySelector("#math-modal h2");
+    if (mathTitle) mathTitle.innerHTML = "Grown-ups only<br>What is the answer?";
     document.querySelectorAll("#numpad button").forEach(function (btn) {
       btn.addEventListener("click", function () {
+        if (mathBusy) return; // "Try again!" is up; a fresh question is coming
         var k = btn.getAttribute("data-k");
         if (k === "back") { mathEntry = mathEntry.slice(0, -1); }
         else if (k === "ok") { checkMath(); return; }
