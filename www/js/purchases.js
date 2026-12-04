@@ -127,29 +127,48 @@
         // Store is up but the product isn't (not created in the store
         // console yet, or metadata still propagating).
         try { s.update(); } catch (e) {}
-        return { ok: false, status: "error", reason: "product-not-found" };
+        return { ok: false, status: "error", reason: "product-not-found",
+                 message: "Product not returned by the store" };
+      }
+      // v13 orders OFFERS, not products: store.order() expects an Offer.
+      // Passing the Product itself makes the Apple adapter mistake the
+      // product id for a discount-offer id (any id !== "$", the default
+      // offer id) and fail instantly with MISSING_OFFER_PARAMS — before
+      // StoreKit is ever contacted, so no payment sheet appears.
+      var offer = null;
+      try { offer = (typeof product.getOffer === "function") ? product.getOffer() : null; } catch (e) {}
+      if (!offer) {
+        // Product is registered locally but the store hasn't loaded a
+        // purchasable offer for it yet (still fetching / not served).
+        try { s.update(); } catch (e) {}
+        return { ok: false, status: "error", reason: "product-not-loaded",
+                 message: "Product loaded without a purchasable offer" };
       }
       return new Promise(function (resolve) {
         pendingPurchase = { resolve: resolve };
         var orderResult;
         try {
-          orderResult = s.order(product);
+          orderResult = s.order(offer);
         } catch (e) {
-          settlePurchase({ ok: false, status: "error" });
+          settlePurchase({ ok: false, status: "error",
+                           message: (e && e.message) ? String(e.message) : "Order threw an exception" });
           return;
         }
         Promise.resolve(orderResult).then(function (err) {
           if (err) {
             var cancelled = !!(CdvPurchase.ErrorCode &&
               err.code === CdvPurchase.ErrorCode.PAYMENT_CANCELLED);
-            settlePurchase({ ok: false, status: cancelled ? "cancelled" : "error" });
+            settlePurchase({ ok: false, status: cancelled ? "cancelled" : "error",
+                             code: (err.code != null ? err.code : undefined),
+                             message: err.message ? String(err.message) : undefined });
           } else if (owned()) {
             settlePurchase({ ok: true, status: "purchased" });
           }
           // Otherwise the approved -> verified -> finished chain
           // settles the pending purchase.
-        }).catch(function () {
-          settlePurchase({ ok: false, status: "error" });
+        }).catch(function (e) {
+          settlePurchase({ ok: false, status: "error",
+                           message: (e && e.message) ? String(e.message) : "Order promise rejected" });
         });
       });
     });

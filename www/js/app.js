@@ -1301,7 +1301,16 @@
       } else if (res && res.status === "unavailable") {
         toast("Purchases work in the App Store version");
       } else {
-        toast("Purchase didn't go through — please try again");
+        // Show the real store error (code + message from purchases.js)
+        // instead of only the generic line, so failures are diagnosable
+        // from a screenshot.
+        var detail = "";
+        if (res) {
+          if (res.code != null && res.code !== "") detail += " [#" + res.code + "]";
+          if (res.message) detail += " " + res.message;
+          else if (res.reason) detail += " (" + res.reason + ")";
+        }
+        toast("Purchase didn't go through — please try again" + detail);
       }
     }).catch(function () { toast("Purchase didn't go through — please try again"); });
   }
