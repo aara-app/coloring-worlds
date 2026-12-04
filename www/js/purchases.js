@@ -21,6 +21,9 @@
   var ready = false;
   var entitlementCb = null;
   var pendingPurchase = null; // {resolve} while a purchase sheet is open
+  var initFailure = null; // why the store is not ready (diagnosable reason)
+  var initializeCalled = false; // plugin store.initialize() is one-shot
+  var handlersRegistered = false;
 
   function isNative() {
     return !!(window.Capacitor && window.Capacitor.isNativePlatform &&
@@ -66,49 +69,176 @@
     }
   }
 
-  /* Register the product + transaction pipeline, then initialize the
-   * store. Resolves true when a real store is ready, false on web /
-   * before the store products exist. Never rejects. */
-  function init(onEntitlement) {
-    if (onEntitlement) entitlementCb = onEntitlement;
-    if (initPromise) return initPromise;
-    initPromise = new Promise(function (resolve) {
-      var s = store();
-      if (!isNative() || !s) { resolve(false); return; }
-      try {
-        s.register([{
-          id: PRODUCT_ID,
-          type: CdvPurchase.ProductType.NON_CONSUMABLE
-        }]);
-        var when = s.when();
-        when.approved(function (tx) {
-          try { tx.verify(); } catch (e) {}
-        });
-        when.verified(function (receipt) {
-          try { receipt.finish(); } catch (e) {}
-          notifyIfOwned();
-          settlePurchase({ ok: true, status: "purchased" });
-        });
-        when.finished(function () {
-          notifyIfOwned();
-          if (owned()) settlePurchase({ ok: true, status: "purchased" });
-        });
-        when.productUpdated(function () { notifyIfOwned(); });
-        when.receiptUpdated(function () { notifyIfOwned(); });
+  function errMsg(e) {
+    if (!e) return "unknown error";
+    if (typeof e === "string") return e;
+    if (e.message) return String(e.message);
+    if (e.code != null) return "code " + e.code;
+    try { return String(e); } catch (x) { return "unknown error"; }
+  }
 
+  /* CdvPurchase is injected by the Capacitor/Cordova bridge and is NOT
+   * guaranteed to exist yet when app.js calls init() at DOMContentLoaded.
+   * The old code checked once and cached the failure forever, so one
+   * unlucky boot left the store dead for the whole session ("Purchases
+   * work in the App Store version" on a real App Store build). Wait for
+   * the bridge (deviceready / poll) before concluding anything. */
+  function waitForStoreJs(timeoutMs) {
+    return new Promise(function (resolve) {
+      if (store()) { resolve(true); return; }
+      var done = false;
+      function finish(ok) {
+        if (done) return;
+        done = true;
+        resolve(ok);
+      }
+      try {
+        document.addEventListener("deviceready", function () {
+          finish(!!store());
+        }, { once: true });
+      } catch (e) {}
+      var waited = 0;
+      var iv = setInterval(function () {
+        if (store()) { clearInterval(iv); finish(true); return; }
+        waited += 100;
+        if (waited >= timeoutMs) { clearInterval(iv); finish(false); }
+      }, 100);
+    });
+  }
+
+  function withTimeout(promise, ms, tag) {
+    return Promise.race([
+      Promise.resolve(promise),
+      new Promise(function (resolve) {
+        setTimeout(function () { resolve(tag); }, ms);
+      })
+    ]);
+  }
+
+  /* Poll until the store serves a purchasable offer for the product
+   * (an offer only exists once the adapter has loaded store pricing). */
+  function waitForOffer(timeoutMs) {
+    var s = store();
+    return new Promise(function (resolve) {
+      var waited = 0;
+      var iv = setInterval(function () {
+        var product = null, offer = null;
+        try { product = s.get(PRODUCT_ID); } catch (e) {}
+        try {
+          offer = (product && typeof product.getOffer === "function")
+            ? product.getOffer() : null;
+        } catch (e) {}
+        if (offer) { clearInterval(iv); resolve(true); return; }
+        waited += 250;
+        if (waited >= timeoutMs) { clearInterval(iv); resolve(false); }
+      }, 250);
+    });
+  }
+
+  function registerHandlers(s) {
+    if (handlersRegistered) return;
+    handlersRegistered = true;
+    s.register([{
+      id: PRODUCT_ID,
+      type: CdvPurchase.ProductType.NON_CONSUMABLE
+    }]);
+    var when = s.when();
+    when.approved(function (tx) {
+      try { tx.verify(); } catch (e) {}
+    });
+    when.verified(function (receipt) {
+      try { receipt.finish(); } catch (e) {}
+      notifyIfOwned();
+      settlePurchase({ ok: true, status: "purchased" });
+    });
+    when.finished(function () {
+      notifyIfOwned();
+      if (owned()) settlePurchase({ ok: true, status: "purchased" });
+    });
+    when.productUpdated(function () { notifyIfOwned(); });
+    when.receiptUpdated(function () { notifyIfOwned(); });
+  }
+
+  /* One initialization attempt. Records the precise failure reason in
+   * initFailure instead of swallowing it, and never rejects. Retries
+   * are possible because a failed attempt clears initPromise (below);
+   * since the plugin's store.initialize() is one-shot per page load, a
+   * retry after it was already called nudges store.update() and waits
+   * for the product offer instead of initializing again. (The plugin
+   * can also wedge initialize() forever: its Apple loadProducts error
+   * callback never resolves its promise — hence the timeout.) */
+  function attemptInit() {
+    return waitForStoreJs(6000).then(function (haveJs) {
+      var s = store();
+      if (!isNative()) { initFailure = "not-native"; return false; }
+      if (!haveJs || !s) {
+        initFailure = "store-js-missing (CdvPurchase undefined)";
+        return false;
+      }
+      try { registerHandlers(s); } catch (e) {
+        initFailure = "register-failed: " + errMsg(e);
+        return false;
+      }
+      if (!initializeCalled) {
+        initializeCalled = true;
         var platforms = [];
         if (CdvPurchase.Platform) {
           if (CdvPurchase.Platform.APPLE_APPSTORE) platforms.push(CdvPurchase.Platform.APPLE_APPSTORE);
           if (CdvPurchase.Platform.GOOGLE_PLAY) platforms.push(CdvPurchase.Platform.GOOGLE_PLAY);
         }
-        var p = platforms.length ? s.initialize(platforms) : s.initialize();
-        Promise.resolve(p).then(function () {
+        var p;
+        try {
+          p = platforms.length ? s.initialize(platforms) : s.initialize();
+        } catch (e) {
+          initFailure = "initialize-threw: " + errMsg(e);
+          return false;
+        }
+        return withTimeout(p, 15000, "__init_timeout__").then(function (r) {
+          if (r === "__init_timeout__") {
+            initFailure = "init-timeout (store.initialize never settled)";
+            return false;
+          }
           ready = true;
+          initFailure = null;
           try { s.update(); } catch (e) {}
           notifyIfOwned();
-          resolve(true);
-        }).catch(function () { resolve(false); });
-      } catch (e) { resolve(false); }
+          return true;
+        }, function (e) {
+          initFailure = "init-failed: " + errMsg(e);
+          return false;
+        });
+      }
+      // Retry path: initialize() was already called; refresh and wait
+      // for the offer to appear.
+      try { s.update(); } catch (e) {}
+      return waitForOffer(8000).then(function (ok) {
+        if (ok) {
+          ready = true;
+          initFailure = null;
+          notifyIfOwned();
+          return true;
+        }
+        if (!initFailure) initFailure = "product-not-loaded after retry";
+        return false;
+      });
+    });
+  }
+
+  /* Register the product + transaction pipeline, then initialize the
+   * store. Resolves true when a real store is ready, false on web /
+   * when initialization failed (see initFailure for why). Never
+   * rejects. A failed attempt is NOT cached: the next call retries. */
+  function init(onEntitlement) {
+    if (onEntitlement) entitlementCb = onEntitlement;
+    if (ready) return Promise.resolve(true);
+    if (initPromise) return initPromise;
+    initPromise = attemptInit().then(function (ok) {
+      if (!ok) initPromise = null; // allow a later call to retry
+      return ok;
+    }, function (e) {
+      initPromise = null;
+      initFailure = initFailure || ("init-error: " + errMsg(e));
+      return false;
     });
     return initPromise;
   }
@@ -119,7 +249,10 @@
   function purchase() {
     return init().then(function (storeReady) {
       var s = store();
-      if (!storeReady || !s) return { ok: false, status: "unavailable" };
+      if (!storeReady || !s) {
+        return { ok: false, status: "unavailable", reason: "store-not-ready",
+                 message: initFailure || "store did not become ready" };
+      }
       if (owned()) return { ok: true, status: "owned" };
       var product = null;
       try { product = s.get(PRODUCT_ID); } catch (e) {}
@@ -178,7 +311,11 @@
   function restore() {
     return init().then(function (storeReady) {
       var s = store();
-      if (!storeReady || !s) return { ok: false, unlocked: false, status: "unavailable" };
+      if (!storeReady || !s) {
+        return { ok: false, unlocked: false, status: "unavailable",
+                 reason: "store-not-ready",
+                 message: initFailure || "store did not become ready" };
+      }
       var attempt = (typeof s.restorePurchases === "function")
         ? Promise.resolve(s.restorePurchases()).catch(function () {})
         : Promise.resolve();
@@ -202,6 +339,7 @@
     restore: restore,
     owned: owned,
     isAvailable: function () { return isNative() && !!store(); },
-    isReady: function () { return ready; }
+    isReady: function () { return ready; },
+    lastInitFailure: function () { return initFailure; }
   };
 })();

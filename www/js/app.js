@@ -1286,7 +1286,7 @@
     if (isUnlocked()) { toast("Already unlocked — enjoy!"); return; }
     var P = window.CC_Purchases;
     if (!P || typeof P.purchase !== "function") {
-      toast("Purchases work in the App Store version");
+      toast("Purchases work in the App Store version (store code not loaded)");
       return;
     }
     toast("Opening the store…");
@@ -1299,7 +1299,12 @@
       } else if (res && res.status === "cancelled") {
         toast("Purchase cancelled");
       } else if (res && res.status === "unavailable") {
-        toast("Purchases work in the App Store version");
+        // Include WHY the store is unavailable (init failure reason
+        // from purchases.js) so a screenshot is diagnosable.
+        var why = "";
+        if (res.message) why = " [" + res.message + "]";
+        else if (res.reason) why = " [" + res.reason + "]";
+        toast("Purchases work in the App Store version" + why);
       } else {
         // Show the real store error (code + message from purchases.js)
         // instead of only the generic line, so failures are diagnosable
@@ -1328,7 +1333,8 @@
         toast("Restored — everything is open!");
         enterHome();
       } else if (res && res.status === "unavailable") {
-        toast(isUnlocked() ? "Already unlocked on this device" : "Restore works in the App Store version");
+        var rwhy = (res && res.message) ? " [" + res.message + "]" : "";
+        toast(isUnlocked() ? "Already unlocked on this device" : "Restore works in the App Store version" + rwhy);
       } else {
         toast("Nothing to restore yet");
       }
